@@ -1,92 +1,119 @@
-#include <stdlib.h>
-#include <stdio.h>
-#include <time.h>
-
 #include "disjoint_set.h"
 
-typedef int T;
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <threads.h>
 
-void shuffle(T* array, size_t n) {
-    srand(time(NULL));
-    for (size_t i=0; i < n-1; i++) {
-        size_t j = i + rand() / (RAND_MAX / (n-1)) + 1;
-        T temp = array[j];
-        array[j] = array[i];
-        array[i] = temp;
+#define CHECK(expr) do {                                                   \
+    if (!(expr)) {                                                         \
+        fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #expr); \
+        exit(EXIT_FAILURE);                                                \
+    }                                                                      \
+} while (0)
+
+/* Check every ordered pair after each operation, including cross-arena links.
+ * Each label is the expected component of the corresponding handle.
+ */
+static void check_partition(disj_elem nodes[4], const int labels[4]) {
+    for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < 4; ++j)
+            CHECK(same_set(nodes[i], nodes[j]) == (labels[i] == labels[j]));
+}
+
+static void test_membership(void) {
+    disj_node left[2], right[2];
+    init_arena(NULL, 0);
+    init_arena(left, 2);
+    init_arena(right, 2);
+    disj_elem nodes[] = {&left[1], &right[0], &right[1], &left[0]};
+
+    check_partition(nodes, (int[]){0, 1, 2, 3});
+    CHECK(unite(nodes[0], nodes[0]));
+    CHECK(!unite(nodes[1], nodes[0]));
+    check_partition(nodes, (int[]){0, 0, 2, 3});
+    CHECK(unite(nodes[0], nodes[1]));
+    CHECK(!unite(nodes[2], nodes[3]));
+    check_partition(nodes, (int[]){0, 0, 2, 2});
+    CHECK(!unite(nodes[3], nodes[0]));
+    check_partition(nodes, (int[]){0, 0, 0, 0});
+    CHECK(unite(nodes[1], nodes[2]));
+}
+
+static int compare_handles(const void *a, const void *b) {
+    uintptr_t left = (uintptr_t)(void *)*(const disj_elem *)a;
+    uintptr_t right = (uintptr_t)(void *)*(const disj_elem *)b;
+    return (left > right) - (left < right);
+}
+
+static void test_deep_chain(void) {
+    const size_t count = 1000000;
+    disj_node *arena = malloc(count * sizeof(*arena));
+    disj_elem *nodes = malloc(count * sizeof(*nodes));
+    CHECK(arena && nodes);
+    init_arena(arena, count);
+    for (size_t i = 0; i < count; ++i)
+        nodes[i] = &arena[i];
+    qsort(nodes, count, sizeof(*nodes), compare_handles);
+
+    for (size_t i = 1; i < count; ++i)
+        CHECK(!unite(nodes[i - 1], nodes[i]));
+    CHECK(atomic_load(&nodes[0]->parent) == nodes[1]);
+    CHECK(same_set(nodes[0], nodes[count - 1]));
+    CHECK(atomic_load(&nodes[0]->parent) == nodes[2]);
+    CHECK(unite(nodes[count - 1], nodes[0]));
+    free(nodes);
+    free(arena);
+}
+
+enum { THREADS = 4, EDGES = 4096 };
+struct worker {
+    disj_node *nodes;
+    atomic_int *ready;
+    bool reverse;
+};
+
+static int merge_edges(void *arg) {
+    struct worker *worker = arg;
+    atomic_fetch_add(worker->ready, 1);
+    while (atomic_load(worker->ready) < THREADS)
+        thrd_yield();
+
+    int merged = 0;
+    for (size_t i = 0; i < EDGES; ++i) {
+        disj_elem a = &worker->nodes[i], b = &worker->nodes[i + 1];
+        if (!unite(worker->reverse ? b : a, worker->reverse ? a : b))
+            ++merged;
+        CHECK(same_set(a, b));
+        CHECK(!same_set(a, &worker->nodes[EDGES + 1]));
     }
+    return merged;
 }
 
-typedef struct Q {
-    disj_elem elem;
-    int data;
-} Q;
-
-const char* check(bool actual, bool expected) {
-	return actual == expected ? "PASS" : "FAIL";
-}
-
-
-bool SAMESET(Q* arr, size_t a, size_t b, bool expected) {
-	bool actual = same_set(arr[a].elem, arr[b].elem);
-	printf("%s: same_set(%zu, %zu): %s\n", check(actual, expected), a, b, actual?"true":"false");
-	return actual == expected;
-}
-
-bool UNITE(Q* arr, size_t a, size_t b, bool before_expected) {
-	SAMESET(arr, a, b, before_expected);
-	bool actual = unite(arr[a].elem, arr[b].elem);
-    printf("%s:   unite(%zu, %zu): %s\n", check(actual, before_expected), a, b, actual?"true":"false");
-    return (actual == before_expected) & SAMESET(arr, a, b, true);
-}
-
-typedef bool command(Q*, size_t, size_t, bool);
-
-typedef struct test {
-	command* cmd;
-	int a, b;
-	bool expected;
-} test;
-
-int main() {
-    #define WORLD_SIZE 1000
-    int map[WORLD_SIZE];
-    for (int i=0; i < WORLD_SIZE; i++) {
-        map[i] = i;
+static void test_contention(void) {
+    disj_node nodes[EDGES + 2];
+    init_arena(nodes, EDGES + 2);
+    atomic_int ready = ATOMIC_VAR_INIT(0);
+    thrd_t threads[THREADS];
+    struct worker workers[THREADS];
+    for (size_t i = 0; i < THREADS; ++i) {
+        workers[i] = (struct worker){nodes, &ready, i % 2 != 0};
+        CHECK(thrd_create(&threads[i], merge_edges, &workers[i]) == thrd_success);
     }
-    shuffle(map, WORLD_SIZE);
-    disj_elem arena[WORLD_SIZE]; 
-    init_arena(arena, WORLD_SIZE);
-    Q arr[10];
-    for (int i=0; i < 10; i++) {
-        arr[i].elem = arena[map[i]];
-        arr[i].data = i;
+    int total = 0;
+    for (size_t i = 0; i < THREADS; ++i) {
+        int merged;
+        CHECK(thrd_join(threads[i], &merged) == thrd_success);
+        total += merged;
     }
-	test suite[] = {
-		{SAMESET, 0, 0, true}, 
-		{SAMESET, 0, 1, false}, 
-		{UNITE,   1, 0, false}, 
-		{SAMESET, 0, 1, true}, 
-		{SAMESET, 0, 2, false}, 
-		{UNITE,   2, 3, false}, 
-		{SAMESET, 3, 2, true}, 
-		{SAMESET, 0, 2, false}, 
-		{SAMESET, 0, 3, false}, 
-		{SAMESET, 1, 2, false}, 
-		{SAMESET, 1, 3, false}, 
-		{UNITE,   3, 0, false}, 
-		{SAMESET, 3, 2, true}, 
-		{SAMESET, 0, 2, true}, 
-		{SAMESET, 0, 3, true}, 
-		{SAMESET, 1, 2, true}, 
-		{SAMESET, 1, 3, true},
-	};
-	int passed = 0, total = 0;
-	for (size_t i=0; i < sizeof(suite) / sizeof(suite[0]); i++) {
-		test t = suite[i];
-		if (t.cmd(arr, t.a, t.b, t.expected))
-			passed++;
-		total++;
-	}
-	printf("Passed %d out of %d\n", passed, total);
-    return 0;
+    CHECK(total == EDGES);
+    CHECK(same_set(&nodes[0], &nodes[EDGES]));
+}
+
+int main(void) {
+    test_membership();
+    test_deep_chain();
+    test_contention();
+    puts("Membership, deep-chain splitting, and concurrent unions passed.");
+    return EXIT_SUCCESS;
 }
