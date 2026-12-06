@@ -1,0 +1,27 @@
+[package]
+name = "disjoint-set-wait-free"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Wait-free concurrent union-find with compact parent storage and batched operations"
+license = "MIT"
+repository = "https://github.com/elazarg/disjoint_set_wait_free"
+readme = "README.md"
+keywords = ["union-find", "disjoint-set", "wait-free", "concurrency"]
+categories = ["algorithms", "concurrency", "data-structures"]
+include = ["src/**", "tests/**", "benches/**", "README.md", "LICENSE*", "Cargo.toml", "Cargo.lock", "disjoint_set.c", "disjoint_set.h", "test.c"]
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+petgraph = { version = "0.8.3", default-features = false }
+uf_rush = "0.2.1"
+
+[[bench]]
+name = "workloads"
+harness = false
+
+[[bench]]
+name = "batch"
+harness = false
