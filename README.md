@@ -21,6 +21,7 @@ and termination arguments. [A Randomized Concurrent Algorithm for Disjoint Set U
 
 The `disjoint-set-wait-free` crate requires Rust 1.100 or newer and has no
 runtime dependencies. Each instance owns a fixed arena. Its integer IDs range from zero to one less than its size.
+Rustup selects Rust 1.100.1 when you run Cargo commands from this checkout.
 
 ```rust
 use disjoint_set_wait_free::DisjointSet;
